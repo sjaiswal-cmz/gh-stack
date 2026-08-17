@@ -321,6 +321,47 @@ func classifyAsyncMergeError(err error) error {
 	return err
 }
 
+// SinglePRMergeResult is the response body from GitHub's plain pull request
+// merge endpoint (PUT /pulls/{number}/merge).
+type SinglePRMergeResult struct {
+	SHA     string `json:"sha"`
+	Merged  bool   `json:"merged"`
+	Message string `json:"message"`
+}
+
+// ErrPRNotMergeable indicates the plain merge endpoint refused to merge the
+// pull request (e.g. it is out of date, has conflicts, or is blocked by
+// required checks).
+var ErrPRNotMergeable = errors.New("pull request is not mergeable")
+
+// MergePR merges a single pull request directly into whatever base branch it
+// currently targets, using GitHub's plain synchronous merge endpoint. Unlike
+// MergeStackAsync, this does not merge the rest of the stack and does not
+// route through a merge queue — it merges exactly the one PR into its current
+// base (e.g. PR2 into PR1's branch when PR2's base is PR1). A blank method
+// lets the server apply the repository's default.
+func (c *Client) MergePR(prNumber int, method string) (*SinglePRMergeResult, error) {
+	type reqBody struct {
+		MergeMethod string `json:"merge_method,omitempty"`
+	}
+
+	body, err := json.Marshal(reqBody{MergeMethod: method})
+	if err != nil {
+		return nil, fmt.Errorf("marshaling request: %w", err)
+	}
+
+	path := fmt.Sprintf("repos/%s/%s/pulls/%d/merge", c.owner, c.repo, prNumber)
+	var result SinglePRMergeResult
+	if err := c.rest.Put(path, bytes.NewReader(body), &result); err != nil {
+		var httpErr *api.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusMethodNotAllowed || httpErr.StatusCode == http.StatusConflict) {
+			return nil, ErrPRNotMergeable
+		}
+		return nil, err
+	}
+	return &result, nil
+}
+
 // mergeMethodFromEnum maps a GraphQL PullRequestMergeMethod enum value
 // (MERGE/SQUASH/REBASE) to the lowercase REST API value. Unknown values fall
 // back to MergeMethodMerge.

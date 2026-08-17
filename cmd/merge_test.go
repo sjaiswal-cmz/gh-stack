@@ -626,3 +626,217 @@ func TestMergeCandidates(t *testing.T) {
 		assert.Empty(t, items)
 	})
 }
+
+func TestRunMerge_IntoParent_MergesIntoImmediateParent(t *testing.T) {
+	var gotPR int
+	var gotMethod string
+	var gotBaseUpdate string
+	var gotBaseUpdatePR int
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(1, "main", openStackPR(1, "b1"), openStackPR(2, "b2"), openStackPR(3, "b3")), nil
+		},
+		RepoMergeConfigFn: func() (*github.RepoMergeConfig, error) {
+			return &github.RepoMergeConfig{MergeAllowed: true, SquashAllowed: true, RebaseAllowed: true, DefaultMethod: "squash"}, nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			gotPR, gotMethod = pr, method
+			return &github.SinglePRMergeResult{Merged: true, SHA: "abc1234"}, nil
+		},
+		UpdatePRBaseFn: func(pr int, base string) error {
+			gotBaseUpdatePR, gotBaseUpdate = pr, base
+			return nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, gotPR, "merges PR #2, not the whole stack")
+	assert.Equal(t, "squash", gotMethod)
+	assert.Equal(t, 3, gotBaseUpdatePR, "PR #3 above the merged PR is retargeted")
+	assert.Equal(t, "b1", gotBaseUpdate, "retargeted onto PR #2's old parent, b1")
+	assert.Contains(t, output, "Merged #2 into b1")
+	assert.Contains(t, output, "Retargeted #3 onto b1")
+}
+
+func TestRunMerge_IntoParent_BottomPR_MergesIntoTrunk(t *testing.T) {
+	var gotPR int
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			gotPR = pr
+			return &github.SinglePRMergeResult{Merged: true, SHA: "abc1234"}, nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"1"})
+	output := collectOutput(cfg, outR, errR)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, gotPR)
+	assert.Contains(t, output, "Merged #1 into main")
+	assert.Contains(t, output, "Retargeted #2 onto main")
+}
+
+func TestRunMerge_IntoParent_NoTopPR_NoRetarget(t *testing.T) {
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			return &github.SinglePRMergeResult{Merged: true, SHA: "abc1234"}, nil
+		},
+		UpdatePRBaseFn: func(pr int, base string) error {
+			t.Fatal("UpdatePRBase should not be called when there's no PR above the merged one")
+			return nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	require.NoError(t, err)
+	assert.Contains(t, output, "Merged #2 into b1")
+	assert.NotContains(t, output, "Retargeted")
+}
+
+func TestRunMerge_IntoParent_RequiresPRNumber(t *testing.T) {
+	setupLocalStack(t, 100, "b2", "b1", "b2")
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(100, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, nil)
+	output := collectOutput(cfg, outR, errR)
+
+	assert.Equal(t, ErrInvalidArgs, err)
+	assert.Contains(t, output, "--into-parent requires a pull request number")
+}
+
+func TestRunMerge_IntoParent_TargetNotMergeable(t *testing.T) {
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), draftStackPR(2, "b2")), nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	assert.Equal(t, ErrInvalidArgs, err)
+	assert.Contains(t, output, "draft")
+}
+
+func TestRunMerge_IntoParent_MergeFailure(t *testing.T) {
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			return nil, github.ErrPRNotMergeable
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	assert.Equal(t, ErrConflict, err)
+	assert.Contains(t, output, "cannot be merged into b1")
+}
+
+func TestRunMerge_IntoParent_ConfirmedInteractively(t *testing.T) {
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.ForceInteractive = true
+	var confirmedPrompt string
+	cfg.ConfirmFn = func(prompt string, defaultValue bool) (bool, error) {
+		confirmedPrompt = prompt
+		return true, nil
+	}
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			return &github.SinglePRMergeResult{Merged: true, SHA: "abc1234"}, nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	require.NoError(t, err)
+	assert.Contains(t, confirmedPrompt, "Merge #2 into b1")
+	assert.Contains(t, output, "Merged #2 into b1")
+}
+
+func TestRunMerge_IntoParent_DeclinedInteractively(t *testing.T) {
+	cfg, outR, errR := config.NewTestConfig()
+	cfg.ForceInteractive = true
+	cfg.ConfirmFn = func(prompt string, defaultValue bool) (bool, error) {
+		return false, nil
+	}
+	cfg.GitHubClientOverride = &github.MockClient{
+		GetStackFn: func(n int) (*github.RemoteStack, error) {
+			return nil, notFoundErr() // not a stack number
+		},
+		FindStackForPRFn: func(n int) (*github.RemoteStack, error) {
+			return remoteStack(5, "main", openStackPR(1, "b1"), openStackPR(2, "b2")), nil
+		},
+		MergePRFn: func(pr int, method string) (*github.SinglePRMergeResult, error) {
+			t.Fatal("MergePR should not be called when the user declines")
+			return nil, nil
+		},
+	}
+
+	opts := fastOptions()
+	opts.intoParent = true
+	err := runMerge(cfg, opts, []string{"2"})
+	output := collectOutput(cfg, outR, errR)
+
+	assert.Equal(t, ErrSilent, err)
+	assert.Contains(t, output, "Cancelled")
+}

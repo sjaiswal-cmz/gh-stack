@@ -453,11 +453,14 @@ Only basic pull request state is checked before merging (open and not a draft); 
 
 If the base branch uses a merge queue, the stack is added to the queue instead of merging directly. The queue chooses the merge method, so the wizard skips the method step and any `--merge-method` (or `--squash`/`--rebase`/`--merge`) flag is ignored with a warning. The selected pull requests are added to the queue together but merge as the queue processes them — they may land in separate groups rather than all at once.
 
+With `--into-parent`, a single pull request number is required, and only that PR is merged into its immediate parent branch within the stack (e.g. PR #2 into PR #1's branch) instead of the whole run being merged into trunk. This bypasses the merge queue and the atomic stack merge entirely, using a plain, single-PR merge — the same as merging that one PR normally on GitHub. The next PR above it in the stack (if any) has its base automatically updated to the new parent; run `gh stack rebase` afterward to bring your local branches in sync.
+
 | Flag | Description |
 |------|-------------|
 | `--merge-method <method>` | Merge method to use: `merge`, `squash`, or `rebase` |
 | `--merge` / `--squash` / `--rebase` | Shorthands for the corresponding merge method |
 | `-y, --yes` | Merge without prompting for confirmation |
+| `--into-parent` | Merge only the given pull request into its immediate parent branch, not into trunk |
 
 **Examples:**
 
@@ -473,6 +476,9 @@ gh stack merge 42
 
 # Merge the whole current stack without prompting, squashing
 gh stack merge --yes --squash
+
+# Merge only PR #2 into its immediate parent branch (e.g. PR #1), not into trunk
+gh stack merge 2 --into-parent
 ```
 
 ### `gh stack view`

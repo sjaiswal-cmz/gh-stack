@@ -20,6 +20,7 @@ type MockClient struct {
 	RepoMergeConfigFn          func() (*RepoMergeConfig, error)
 	MergeStackAsyncFn          func(int, string, string) (*AsyncMergeResult, error)
 	GetAsyncMergeResultFn      func(int, string) (*AsyncMergeResult, error)
+	MergePRFn                  func(int, string) (*SinglePRMergeResult, error)
 	PRTitlesFn                 func([]int) (map[int]string, error)
 	BaseBranchUsesMergeQueueFn func(string) (bool, error)
 }
@@ -155,6 +156,13 @@ func (m *MockClient) GetAsyncMergeResult(prNumber int, uuid string) (*AsyncMerge
 			SHA:     "mockmergesha",
 		},
 	}, nil
+}
+
+func (m *MockClient) MergePR(prNumber int, method string) (*SinglePRMergeResult, error) {
+	if m.MergePRFn != nil {
+		return m.MergePRFn(prNumber, method)
+	}
+	return &SinglePRMergeResult{Merged: true, SHA: "mockmergesha"}, nil
 }
 
 func (m *MockClient) PRTitles(numbers []int) (map[int]string, error) {

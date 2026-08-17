@@ -10,6 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/cli/go-gh/v2/pkg/api"
+	"github.com/cli/go-gh/v2/pkg/prompter"
 	"github.com/github/gh-stack/internal/config"
 	"github.com/github/gh-stack/internal/git"
 	"github.com/github/gh-stack/internal/github"
@@ -24,6 +25,7 @@ type mergeOptions struct {
 	rebase      bool
 	merge       bool
 	yes         bool
+	intoParent  bool
 
 	// pollInterval and maxPolls control the status polling loop in the
 	// non-interactive path. Zero values fall back to sane defaults; tests set
@@ -67,7 +69,15 @@ any such failure is reported back to you. Bypassing merge requirements is not
 supported for stacks.
 
 If the base branch uses a merge queue, the stack is added to the queue and merges
-once the queue processes it; otherwise it is merged directly.`,
+once the queue processes it; otherwise it is merged directly.
+
+With --into-parent, a single pull request number is required, and only that PR
+is merged into its immediate parent branch within the stack (e.g. PR #2 into PR
+#1's branch) rather than the whole run being merged into trunk. This bypasses
+the merge queue and GitHub's atomic stack merge entirely, using a plain,
+single-PR merge. The next PR above it in the stack (if any) has its base
+automatically updated to the new parent so it keeps building on the right
+branch; run "gh stack rebase" afterward to bring your local branches in sync.`,
 		Example: `  # Merge the current stack (interactive picker)
   $ gh stack merge
 
@@ -78,7 +88,10 @@ once the queue processes it; otherwise it is merged directly.`,
   $ gh stack merge 42
 
   # Merge the whole current stack without prompting, squashing
-  $ gh stack merge --yes --squash`,
+  $ gh stack merge --yes --squash
+
+  # Merge only PR #2 into its immediate parent branch (e.g. PR #1), not into trunk
+  $ gh stack merge 2 --into-parent`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runMerge(cfg, opts, args)
@@ -90,6 +103,7 @@ once the queue processes it; otherwise it is merged directly.`,
 	cmd.Flags().BoolVar(&opts.squash, "squash", false, "Squash and merge")
 	cmd.Flags().BoolVar(&opts.rebase, "rebase", false, "Rebase and merge")
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "Merge without prompting for confirmation")
+	cmd.Flags().BoolVar(&opts.intoParent, "into-parent", false, "Merge only the given pull request into its immediate parent branch, not into trunk")
 
 	return cmd
 }
@@ -113,6 +127,10 @@ func runMerge(cfg *config.Config, opts *mergeOptions, args []string) error {
 	}
 
 	candidates, blocker := mergeCandidates(remoteStack)
+
+	if opts.intoParent {
+		return runMergeIntoParent(cfg, client, remoteStack, target, candidates, blocker, method, opts)
+	}
 
 	preselectIndex := -1
 	targetPR := 0
@@ -436,6 +454,115 @@ func runMergeHeadless(cfg *config.Config, client github.ClientOps, base string, 
 
 	cfg.Warningf("Merge is still in progress. Check the pull requests on GitHub.")
 	return ErrAPIFailure
+}
+
+// runMergeIntoParent merges a single pull request directly into its immediate
+// parent branch within the stack (the branch it is currently based on) rather
+// than merging the whole run up into trunk. It bypasses the merge queue and
+// GitHub's atomic stack-merge API, using a plain single-PR merge instead. The
+// next PR above the merged one (if any) has its base updated to the new parent
+// so it keeps building on the right branch.
+func runMergeIntoParent(cfg *config.Config, client github.ClientOps, rs *github.RemoteStack, target mergeTarget, candidates []mergeview.PRItem, blocker *github.RemoteStackPR, method string, opts *mergeOptions) error {
+	if !target.hasPR {
+		cfg.Errorf("--into-parent requires a pull request number, e.g. `gh stack merge <pr-number> --into-parent`")
+		return ErrInvalidArgs
+	}
+
+	idx := indexOfPR(candidates, target.prNumber)
+	if idx < 0 {
+		return explainNonMergeableTarget(cfg, rs, target.prNumber, blocker)
+	}
+
+	parent := rs.Base.Ref
+	if idx > 0 {
+		parent = candidates[idx-1].Branch
+	}
+
+	mergeCfg, err := client.RepoMergeConfig()
+	if err != nil {
+		cfg.Errorf("failed to fetch repository merge settings: %s", err)
+		return ErrAPIFailure
+	}
+	allowed := mergeCfg.AllowedMethods()
+	if len(allowed) == 0 {
+		cfg.Errorf("this repository does not allow any merge methods")
+		return ErrAPIFailure
+	}
+	if method != "" && !mergeCfg.Allows(method) {
+		cfg.Errorf("this repository does not allow %s merges", method)
+		return ErrInvalidArgs
+	}
+	if method == "" {
+		method = mergeCfg.DefaultMethod
+		if !mergeCfg.Allows(method) {
+			method = allowed[0]
+		}
+	}
+
+	if cfg.IsInteractive() && !opts.yes {
+		proceed, err := confirmMergeIntoParent(cfg, target.prNumber, parent)
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			cfg.Infof("Cancelled operation, nothing merged")
+			return ErrSilent
+		}
+	}
+
+	cfg.Printf("Merging #%d into %s via %s...", target.prNumber, parent, method)
+
+	res, err := client.MergePR(target.prNumber, method)
+	if err != nil {
+		if errors.Is(err, github.ErrPRNotMergeable) {
+			cfg.Errorf("pull request #%d cannot be merged into %s right now (conflicts, required checks, or it is out of date)", target.prNumber, parent)
+			return ErrConflict
+		}
+		cfg.Errorf("failed to merge #%d: %s", target.prNumber, err)
+		return ErrAPIFailure
+	}
+	if !res.Merged {
+		message := res.Message
+		if message == "" {
+			message = "merge did not complete"
+		}
+		cfg.Errorf("merge failed: %s", message)
+		return mergeFailureExit(message)
+	}
+
+	mergedSuccess(cfg, fmt.Sprintf("#%d", target.prNumber), parent, res.SHA)
+
+	if idx+1 < len(candidates) {
+		next := candidates[idx+1]
+		if err := client.UpdatePRBase(next.Number, parent); err != nil {
+			cfg.Warningf("merged #%d, but failed to update #%d's base branch to %s: %s", target.prNumber, next.Number, parent, err)
+			cfg.Printf("Update it manually, or run `%s` to fix up the stack.", cfg.ColorCyan("gh stack rebase"))
+			return nil
+		}
+		cfg.Printf("Retargeted #%d onto %s", next.Number, parent)
+	}
+
+	cfg.Printf("Run `%s` to bring your local branches in sync.", cfg.ColorCyan("gh stack rebase"))
+	return nil
+}
+
+// confirmMergeIntoParent asks the user to confirm a single-PR merge into its
+// parent branch before it happens. Returns errInterrupt on Ctrl+C.
+func confirmMergeIntoParent(cfg *config.Config, prNumber int, parent string) (bool, error) {
+	prompt := fmt.Sprintf("Merge #%d into %s?", prNumber, parent)
+	if cfg.ConfirmFn != nil {
+		return cfg.ConfirmFn(prompt, true)
+	}
+	p := prompter.New(cfg.In, cfg.Out, cfg.Err)
+	ok, err := p.Confirm(prompt, true)
+	if err != nil {
+		if isInterruptError(err) {
+			printInterrupt(cfg)
+			return false, errInterrupt
+		}
+		return false, err
+	}
+	return ok, nil
 }
 
 // baseBranchUsesMergeQueue reports whether the stack's base branch merges through
